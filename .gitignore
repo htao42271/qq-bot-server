@@ -28,11 +28,10 @@ output/*
 buffer/*
 !buffer/.gitkeep
 *.log
+*.log.*
 
 # IDE and OS
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
-
-

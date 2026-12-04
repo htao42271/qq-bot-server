@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import logging
+import math
 import os
 import re
 import time
@@ -11,6 +12,7 @@ from typing import Any, Callable, TypeVar
 
 import aiohttp
 import botpy
+import pikepdf
 from botpy.http import Route
 from botpy.message import GroupMessage
 from dotenv import load_dotenv
@@ -21,8 +23,11 @@ OUTPUT_DIR = PROJECT_ROOT / "output"
 BUFFER_DIR = PROJECT_ROOT / "buffer"
 ENV_FILE = Path(__file__).with_name(".env")
 
-BASE64_FILE_LIMIT = 6 * 1024 * 1024
-MAX_FILE_SIZE = 100 * 1024 * 1024
+DIRECT_FILE_LIMIT = 5 * 1000 * 1000
+MAX_FILE_SIZE = 200 * 1024 * 1024
+SPLIT_TARGET_SIZE = int(MAX_FILE_SIZE * 0.9)
+MAX_SPLIT_PARTS = 4
+MAX_PASSIVE_REPLIES = 5
 MD5_10M_SIZE = 10_002_432
 UPLOAD_RETRIES = 3
 MAX_QUEUE_SIZE = int(os.getenv("MAX_QUEUE_SIZE", "5"))
@@ -34,17 +39,52 @@ load_dotenv(ENV_FILE)
 APPID = os.getenv("QQ_BOT_APPID")
 SECRET = os.getenv("QQ_BOT_SECRET")
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
 logger = logging.getLogger("jmcomic-bot")
+logger.setLevel(logging.INFO)
+
+# 业务日志同时写入 botpy.log，避免控制台关闭后无法追溯上传失败原因。
+file_handler = logging.FileHandler(PROJECT_ROOT / "botpy.log", encoding="utf-8")
+file_handler.setFormatter(logging.Formatter(LOG_FORMAT))
+logger.addHandler(file_handler)
+
+# jmcomic 自带日志默认只输出到隐藏的控制台，这里也接一份到 botpy.log。
+jm_logger = logging.getLogger("jmcomic")
+jm_logger.setLevel(logging.INFO)
+jm_file_handler = logging.FileHandler(PROJECT_ROOT / "botpy.log", encoding="utf-8")
+jm_file_handler.setFormatter(
+    logging.Formatter(
+        "%(asctime)s [%(levelname)s] jmcomic [%(threadName)s]:【%(topic)s】%(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+)
+jm_logger.addHandler(jm_file_handler)
 
 
 def extract_album_id(content: str) -> str | None:
     """从“JM123456”或“123456其他文字”中提取车牌号。"""
     match = re.search(r"(?:JM\s*)?(\d{3,})", content, flags=re.IGNORECASE)
     return match.group(1) if match else None
+
+
+def download_once(album_id: str, impl: str) -> None:
+    """用指定客户端下载一次，导出文件名固定为请求时的数字 ID。"""
+    option = JmOption.construct(
+        {
+            "dir_rule": {"base_dir": str(BUFFER_DIR)},
+            "client": {"impl": impl},
+        }
+    )
+    download_album(
+        album_id,
+        option=option,
+        extra=Feature.export_pdf(
+            pdf_dir=str(OUTPUT_DIR),
+            filename_rule=album_id,
+            delete_original_file=True,
+        ),
+    )
 
 
 def download_jm(album_id: str) -> Path:
@@ -57,23 +97,78 @@ def download_jm(album_id: str) -> Path:
         logger.info("复用已有 PDF：%s", pdf_path.name)
         return pdf_path
 
-    option = JmOption.construct(
-        {"dir_rule": {"base_dir": str(BUFFER_DIR)}}
-    )
-    download_album(
-        album_id,
-        option=option,
-        extra=Feature.export_pdf(
-            pdf_dir=str(OUTPUT_DIR),
-            filename_rule="Aid",
-            delete_original_file=True,
-        ),
-    )
+    last_error: Exception | None = None
+    for impl in ("api", "html"):
+        try:
+            download_once(album_id, impl)
+        except Exception as exc:
+            last_error = exc
+            logger.warning("%s 客户端下载失败：%s", impl, exc)
+        if pdf_path.is_file() and pdf_path.stat().st_size > 0:
+            logger.info("使用 %s 客户端下载成功：%s", impl, pdf_path.name)
+            return pdf_path
+        logger.warning("%s 客户端未生成有效 PDF，尝试下一个客户端", impl)
 
-    if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
-        raise FileNotFoundError(f"下载结束，但没有找到有效的 {pdf_path.name}")
+    detail = f"；最后错误：{str(last_error)[:60]}" if last_error else ""
+    raise ValueError(f"JM{album_id} 下载失败：上游返回 0 张图片{detail}")
 
-    return pdf_path
+
+def split_pdf_into_parts(pdf_path: Path) -> list[Path]:
+    """把超过单文件上限的 PDF 拆成多个可发送的分卷。"""
+    file_size = pdf_path.stat().st_size
+    if file_size <= MAX_FILE_SIZE:
+        return [pdf_path]
+
+    with pikepdf.open(str(pdf_path)) as pdf:
+        total_pages = len(pdf.pages)
+        if total_pages == 0:
+            raise ValueError(f"{pdf_path.name} 没有可拆分的页面")
+
+        estimated_parts = math.ceil(file_size / SPLIT_TARGET_SIZE)
+        if estimated_parts > MAX_SPLIT_PARTS:
+            raise ValueError(
+                f"PDF 大小 {file_size / 1024 / 1024:.1f} MiB，拆分后仍需超过 "
+                f"{MAX_SPLIT_PARTS} 个文件，请先压缩"
+            )
+
+        pages_per_part = math.ceil(total_pages / estimated_parts)
+        page_starts = list(range(0, total_pages, pages_per_part))
+        parts_needed = len(page_starts)
+
+        part_paths = [
+            pdf_path.with_name(f"{pdf_path.stem}_part{i}.pdf")
+            for i in range(1, parts_needed + 1)
+        ]
+        if all(
+            part.is_file() and 0 < part.stat().st_size <= MAX_FILE_SIZE
+            for part in part_paths
+        ):
+            logger.info("复用已拆分的 PDF：%s", ", ".join(p.name for p in part_paths))
+            return part_paths
+
+        temp_paths = [part.with_suffix(".pdf.tmp") for part in part_paths]
+        try:
+            for temp_path, start in zip(temp_paths, page_starts):
+                chunk = pikepdf.Pdf.new()
+                for page in pdf.pages[start : start + pages_per_part]:
+                    chunk.pages.append(page)
+                chunk.save(str(temp_path))
+                chunk.close()
+
+            for temp_path, part_path in zip(temp_paths, part_paths):
+                size = temp_path.stat().st_size
+                if size == 0 or size > MAX_FILE_SIZE:
+                    raise ValueError(
+                        f"分卷 {temp_path.name} 大小为 {size} 字节，超过可发送上限"
+                    )
+                temp_path.replace(part_path)
+        finally:
+            for temp_path in temp_paths:
+                if temp_path.exists():
+                    temp_path.unlink()
+
+    logger.info("PDF 已拆分为 %s 个分卷，每份约 %s 页", parts_needed, pages_per_part)
+    return part_paths
 
 
 def compute_file_hashes(path: Path) -> dict[str, str]:
@@ -104,6 +199,32 @@ def read_file_chunk(path: Path, offset: int, length: int) -> bytes:
     with path.open("rb") as file:
         file.seek(offset)
         return file.read(length)
+
+
+def iter_part_ranges(
+    parts: list[dict[str, Any]], block_size: int, file_size: int
+) -> list[tuple[int, int, int]]:
+    """计算每个分片的 (index, offset, length)。
+
+    官方 parts[].index 从 0 开始，但这里用累计偏移而不是 index * block_size，
+    因此也兼容从 1 开始的返回格式。
+    """
+    ordered = sorted(parts, key=lambda part: int(part["index"]))
+    ranges: list[tuple[int, int, int]] = []
+    offset = 0
+
+    for part in ordered:
+        index = int(part["index"])
+        part_size = int(part.get("block_size") or block_size)
+        length = min(part_size, file_size - offset)
+        if length <= 0:
+            break
+        ranges.append((index, offset, length))
+        offset += length
+
+    if offset != file_size:
+        raise ValueError(f"分片大小合计 {offset} 与文件大小 {file_size} 不一致")
+    return ranges
 
 
 async def run_in_daemon_thread(function: Callable[..., T], *args: Any) -> T:
@@ -171,7 +292,9 @@ async def chunked_upload_group_pdf(message: GroupMessage, pdf_path: Path) -> dic
     """按照 QQ 官方大文件协议分片上传 PDF。"""
     file_size = pdf_path.stat().st_size
     if file_size > MAX_FILE_SIZE:
-        raise ValueError("PDF 超过 QQ 附件 100 MB 上限")
+        raise ValueError(
+            f"PDF 大小 {file_size / 1024 / 1024:.1f} MiB，超过 QQ 附件 200 MiB 上限"
+        )
 
     hashes = await asyncio.to_thread(compute_file_hashes, pdf_path)
     prepare_route = Route(
@@ -184,7 +307,7 @@ async def chunked_upload_group_pdf(message: GroupMessage, pdf_path: Path) -> dic
         json={
             "file_type": 4,
             "file_name": pdf_path.name,
-            "file_size": file_size,
+            "file_size": str(file_size),
             **hashes,
         },
     )
@@ -192,6 +315,8 @@ async def chunked_upload_group_pdf(message: GroupMessage, pdf_path: Path) -> dic
     upload_id = prepared["upload_id"]
     block_size = int(prepared["block_size"])
     parts = prepared["parts"]
+    part_ranges = iter_part_ranges(parts, block_size, file_size)
+    parts_by_index = {int(part["index"]): part for part in parts}
     finish_route = Route(
         "POST",
         "/v2/groups/{group_openid}/upload_part_finish",
@@ -200,22 +325,21 @@ async def chunked_upload_group_pdf(message: GroupMessage, pdf_path: Path) -> dic
 
     timeout = aiohttp.ClientTimeout(total=300)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        for part in parts:
-            index = int(part["index"])
-            offset = (index - 1) * block_size
-            length = min(block_size, file_size - offset)
+        for index, offset, length in part_ranges:
             data = await asyncio.to_thread(read_file_chunk, pdf_path, offset, length)
             part_md5 = hashlib.md5(data).hexdigest()
 
-            logger.info("上传 PDF 分片 %s/%s（%s 字节）", index, len(parts), length)
-            await put_part(session, part["presigned_url"], data, index)
+            logger.info(
+                "上传 PDF 分片 index=%s（%s/%s 字节）", index, offset + length, file_size
+            )
+            await put_part(session, parts_by_index[index]["presigned_url"], data, index)
             await post_with_retry(
                 message,
                 finish_route,
                 {
                     "upload_id": upload_id,
                     "part_index": index,
-                    "block_size": len(data),
+                    "block_size": str(len(data)),
                     "md5": part_md5,
                 },
                 f"确认分片 {index}",
@@ -237,8 +361,10 @@ async def chunked_upload_group_pdf(message: GroupMessage, pdf_path: Path) -> dic
 async def upload_group_pdf(message: GroupMessage, pdf_path: Path) -> dict[str, Any]:
     file_size = pdf_path.stat().st_size
     if file_size > MAX_FILE_SIZE:
-        raise ValueError("PDF 超过 QQ 附件 100 MB 上限")
-    if file_size > BASE64_FILE_LIMIT:
+        raise ValueError(
+            f"PDF 大小 {file_size / 1024 / 1024:.1f} MiB，超过 QQ 附件 200 MiB 上限"
+        )
+    if file_size > DIRECT_FILE_LIMIT:
         return await chunked_upload_group_pdf(message, pdf_path)
 
     file_data = await asyncio.to_thread(
@@ -287,12 +413,13 @@ class MyClient(botpy.Client):
                 await self._process_request(message, album_id, member_openid)
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
                 logger.exception("处理 JM%s 失败", album_id)
                 try:
+                    reason = str(exc).strip() or exc.__class__.__name__
                     await message.reply(
-                        content=f"JM{album_id} 处理失败，请稍后重试。",
-                        msg_seq=4,
+                        content=f"JM{album_id} 处理失败：{reason[:80]}",
+                        msg_seq=9,
                     )
                 except Exception:
                     logger.exception("向群聊发送失败通知时发生异常")
@@ -307,20 +434,27 @@ class MyClient(botpy.Client):
         member_openid: str,
     ) -> None:
         pdf_path = await run_in_daemon_thread(download_jm, album_id)
-        media = await upload_group_pdf(message, pdf_path)
+        parts = await asyncio.to_thread(split_pdf_into_parts, pdf_path)
 
-        await message.reply(
-            msg_type=7,
-            content="",
-            media={"file_info": media["file_info"]},
-            msg_seq=2,
-        )
+        for index, part_path in enumerate(parts, start=1):
+            logger.info("发送分卷 %s/%s：%s", index, len(parts), part_path.name)
+            media = await upload_group_pdf(message, part_path)
+            await message.reply(
+                msg_type=7,
+                content="",
+                media={"file_info": media["file_info"]},
+                msg_seq=1 + index,
+            )
 
-        mention = f"<@{member_openid}>" if member_openid else ""
-        await message.reply(
-            content=f"{mention} 你的文件已下载好".strip(),
-            msg_seq=3,
-        )
+        # 群被动回复每条消息最多 5 次：1 次入队提示 + N 次文件 + 可选 1 次 @提示。
+        if len(parts) + 2 <= MAX_PASSIVE_REPLIES:
+            mention = f"<@{member_openid}>" if member_openid else ""
+            await message.reply(
+                content=f"{mention} 你的文件已下载好".strip(),
+                msg_seq=2 + len(parts),
+            )
+        else:
+            logger.info("分卷数为 %s，跳过 @ 提示以避免超过被动回复次数限制", len(parts))
 
     async def on_group_at_message_create(self, message: GroupMessage):
         content = message.content.strip()

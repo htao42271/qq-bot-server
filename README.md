@@ -4,13 +4,15 @@
 
 ## 功能
 
-- 从群聊消息中识别 `JM123456` 或纯数字格式
-- 原始图片临时存放在 `buffer/`，PDF 合并到 `output/{JM号}.pdf`
-- 自动复用已经生成的 PDF
-- 小文件使用 Base64 上传，大文件使用 QQ 原生分片上传
+- 从群聊消息中识别 `JM123456`、纯数字或章节号，PDF 按用户输入的 ID 命名
+- 原始图片临时存放在 `buffer/`，PDF 合并到 `output/{ID}.pdf`
+- 自动复用已经生成的 PDF 和拆分后的分卷
+- 小于等于 5 MB 使用 Base64 上传，更大文件使用 QQ 原生分片上传
+- 超过单文件上限的 PDF 自动拆分，最多 4 个分卷
+- API 客户端拿不到图片时自动切换 HTML 客户端重试，失败时给出明确原因
 - 同一 JM 号并发请求自动串行化
 - 文件发送成功后 @原请求用户
-- 分片上传与平台确认自动重试
+- 业务日志与 jmcomic 日志统一写入 `botpy.log`，便于排查
 
 ## 环境要求
 
@@ -63,6 +65,20 @@ USER_COOLDOWN_SECONDS=60
 
 ## 运行
 
+Windows（推荐）：
+
+```bat
+start_qq-bot-server.bat
+```
+
+需要停止时双击：
+
+```bat
+stop_qq-bot-server.bat
+```
+
+也可以手动运行：
+
 ```bash
 python jmcomic/bot_server.py
 ```
@@ -84,11 +100,14 @@ python jmcomic/bot_server.py
 - 下载运行在守护线程中，按 `Ctrl+C` 时不会因同步下载而无法退出
 
 可通过 `.env` 调整 `MAX_QUEUE_SIZE` 和 `USER_COOLDOWN_SECONDS`。队列不宜设置过大，因为 QQ 群聊被动回复存在有效期。
+
 ## 文件上传说明
 
-- 小于等于 6 MiB：通过 QQ 富媒体 Base64 接口上传
-- 大于 6 MiB：通过 QQ 官方大文件分片接口上传
-- QQ 附件上限按当前平台能力设为 100 MB
+- 小于等于 5 MB：通过 QQ 富媒体 Base64 接口上传
+- 大于 5 MB：通过 QQ 官方大文件分片接口上传
+- 单文件上限按当前平台能力设为 200 MiB（约 210 MB）
+- 超过上限的 PDF 会自动按页数拆成 `{JM号}_part1.pdf`、`_part2.pdf`……，最多 4 个分卷
+- 拆好的分卷会缓存在 `output/`，下次同一文件直接复用
 - 下载原图临时存放在 `buffer/`，合并成功后由 jmcomic 自动清理
 - 下载生成的 PDF 保存在 `output/`，两个运行目录的内容都不会提交到 Git
 
@@ -107,7 +126,9 @@ python jmcomic/bot_server.py
 ├── .gitignore
 ├── LICENSE
 ├── README.md
-└── requirements.txt
+├── requirements.txt
+├── start_qq-bot-server.bat
+└── stop_qq-bot-server.bat
 ```
 
 ## 常见问题
@@ -118,7 +139,11 @@ python jmcomic/bot_server.py
 
 ### 提示文件超过限制
 
-QQ 当前大附件能力最高为 100 MB。需要降低图片质量、拆分 PDF，或改为发送外部下载链接。
+QQ 当前大附件能力最高为 200 MiB（约 210 MB），机器人会自动拆分超限 PDF 并按分卷依次发送。若仍需超过 4 个分卷，或单页本身过大，请先压缩或改用外部下载链接。
+
+### 下载失败并提示"上游返回 0 张图片"
+
+jmcomic 的 API 客户端有时会对部分本子返回空图片列表。机器人会先尝试 API，失败后自动切换 HTML 客户端重试；若两种方式都失败，群里会给出明确原因。可稍后再试，或查看 `botpy.log` 中的 jmcomic 详细日志。
 
 ### 被动回复超时
 
@@ -127,12 +152,3 @@ QQ 当前大附件能力最高为 100 MB。需要降低图片质量、拆分 PDF
 ## 安全与合规
 
 请遵守所在地法律、内容来源网站条款、QQ 开放平台规则及版权要求。仅下载和传播你有权使用的内容。项目维护者不对滥用行为负责。
-
-## License
-
-MIT
-
-
-
-
-
